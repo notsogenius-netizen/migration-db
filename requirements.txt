@@ -1,0 +1,6 @@
+psycopg2-binary>=2.9.10
+tqdm==4.66.1
+python-dotenv==1.0.0
+sshtunnel>=0.4.0
+paramiko<4.0.0
+

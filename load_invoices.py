@@ -34,15 +34,16 @@ logger = logging.getLogger(__name__)
 class InvoiceLoader:
     """Handles loading invoice data from CSV to PostgreSQL."""
     
-    def __init__(self, db_url: str, csv_files: list, batch_size: int = 10000, use_tunnel: bool = False):
+    def __init__(self, db_url: str, csv_files: list, batch_size: int = 10000, use_tunnel: bool = False, insert_batch_size: int = 1000):
         """
         Initialize the loader.
         
         Args:
             db_url: PostgreSQL connection URL
             csv_files: List of paths to CSV files (or single path as string)
-            batch_size: Number of rows per savepoint
+            batch_size: Number of rows per commit (default: 10000)
             use_tunnel: Whether to use SSH tunnel for connection
+            insert_batch_size: Number of rows per batch insert (default: 1000)
         """
         self.db_url = db_url
         self.use_tunnel = use_tunnel
@@ -53,6 +54,7 @@ class InvoiceLoader:
         else:
             self.csv_files = csv_files
         self.batch_size = batch_size
+        self.insert_batch_size = insert_batch_size
         self.conn = None
         self.cursor = None
         
@@ -422,9 +424,128 @@ class InvoiceLoader:
             logger.debug(f"Problematic row: {row}")
             return None
     
-    def insert_row(self, row_data: Dict) -> Tuple[bool, Optional[str]]:
+    def batch_insert_simple(self, rows_data: list) -> Tuple[int, int]:
         """
-        Insert a single row into the database.
+        Batch insert rows using execute_values for maximum performance.
+        Simple INSERT with ON CONFLICT DO NOTHING (no update logic).
+        
+        Args:
+            rows_data: List of transformed row dictionaries
+            
+        Returns:
+            Tuple of (successful_count, failed_count)
+        """
+        if not rows_data:
+            return 0, 0
+        
+        try:
+            # Prepare the values as tuples in correct order
+            columns = [
+                'invoice_id', 'tenant_profile_id', 'lease_id', 'charge_code', 'charge_name',
+                'net_amount', 'vat_amount', 'gross_amount', 'paid_amount', 'balance',
+                'payment_status', 'invoice_date', 'due_date', 'post_date', 'payment_date',
+                'property_id', 'currency', 'doc_seq', 'brand_id', 'transaction_date',
+                'pms_created_date', 'pms_last_modified_date', 'created_at', 'updated_at',
+                'created_by', 'updated_by', 'pms_hmy'
+            ]
+            
+            values = [tuple(row[col] for col in columns) for row in rows_data]
+            
+            # Use execute_values for batch insert
+            insert_sql = """
+                INSERT INTO cenomi.invoices (
+                    invoice_id, tenant_profile_id, lease_id, charge_code, charge_name,
+                    net_amount, vat_amount, gross_amount, paid_amount, balance,
+                    payment_status, invoice_date, due_date, post_date, payment_date,
+                    property_id, currency, doc_seq, brand_id, transaction_date,
+                    pms_created_date, pms_last_modified_date, created_at, updated_at,
+                    created_by, updated_by, pms_hmy
+                ) VALUES %s
+                ON CONFLICT (pms_hmy) DO NOTHING
+            """
+            
+            extras.execute_values(self.cursor, insert_sql, values, page_size=len(values))
+            return len(rows_data), 0
+            
+        except Exception as e:
+            logger.error(f"Batch insert failed: {e}")
+            return 0, len(rows_data)
+    
+    def batch_insert_upsert(self, rows_data: list) -> Tuple[int, int]:
+        """
+        Batch insert rows with UPSERT logic using execute_values.
+        Simpler UPSERT: updates only if newer pms_last_modified_date.
+        
+        Args:
+            rows_data: List of transformed row dictionaries
+            
+        Returns:
+            Tuple of (successful_count, failed_count)
+        """
+        if not rows_data:
+            return 0, 0
+        
+        try:
+            # Prepare the values as tuples in correct order
+            columns = [
+                'invoice_id', 'tenant_profile_id', 'lease_id', 'charge_code', 'charge_name',
+                'net_amount', 'vat_amount', 'gross_amount', 'paid_amount', 'balance',
+                'payment_status', 'invoice_date', 'due_date', 'post_date', 'payment_date',
+                'property_id', 'currency', 'doc_seq', 'brand_id', 'transaction_date',
+                'pms_created_date', 'pms_last_modified_date', 'created_at', 'updated_at',
+                'created_by', 'updated_by', 'pms_hmy'
+            ]
+            
+            values = [tuple(row[col] for col in columns) for row in rows_data]
+            
+            # Use execute_values with simplified UPSERT (only update if newer)
+            upsert_sql = """
+                INSERT INTO cenomi.invoices (
+                    invoice_id, tenant_profile_id, lease_id, charge_code, charge_name,
+                    net_amount, vat_amount, gross_amount, paid_amount, balance,
+                    payment_status, invoice_date, due_date, post_date, payment_date,
+                    property_id, currency, doc_seq, brand_id, transaction_date,
+                    pms_created_date, pms_last_modified_date, created_at, updated_at,
+                    created_by, updated_by, pms_hmy
+                ) VALUES %s
+                ON CONFLICT (pms_hmy) 
+                DO UPDATE SET
+                    tenant_profile_id = EXCLUDED.tenant_profile_id,
+                    lease_id = EXCLUDED.lease_id,
+                    charge_code = EXCLUDED.charge_code,
+                    charge_name = EXCLUDED.charge_name,
+                    net_amount = EXCLUDED.net_amount,
+                    vat_amount = EXCLUDED.vat_amount,
+                    gross_amount = EXCLUDED.gross_amount,
+                    paid_amount = EXCLUDED.paid_amount,
+                    balance = EXCLUDED.balance,
+                    payment_status = EXCLUDED.payment_status,
+                    invoice_date = EXCLUDED.invoice_date,
+                    due_date = EXCLUDED.due_date,
+                    post_date = EXCLUDED.post_date,
+                    payment_date = EXCLUDED.payment_date,
+                    property_id = EXCLUDED.property_id,
+                    currency = EXCLUDED.currency,
+                    doc_seq = EXCLUDED.doc_seq,
+                    brand_id = EXCLUDED.brand_id,
+                    transaction_date = EXCLUDED.transaction_date,
+                    pms_created_date = EXCLUDED.pms_created_date,
+                    pms_last_modified_date = EXCLUDED.pms_last_modified_date,
+                    updated_at = EXCLUDED.updated_at
+                WHERE EXCLUDED.pms_last_modified_date > cenomi.invoices.pms_last_modified_date
+                   OR cenomi.invoices.pms_last_modified_date IS NULL
+            """
+            
+            extras.execute_values(self.cursor, upsert_sql, values, page_size=len(values))
+            return len(rows_data), 0
+            
+        except Exception as e:
+            logger.error(f"Batch upsert failed: {e}")
+            return 0, len(rows_data)
+    
+    def _insert_row_with_upsert(self, row_data: Dict) -> Tuple[bool, Optional[str]]:
+        """
+        Insert a single row with full UPSERT logic.
         If pms_hmy already exists, compare pms_last_modified_date and update if newer.
         
         Args:
@@ -603,7 +724,10 @@ class InvoiceLoader:
         # Process each CSV file
         for file_index, csv_file in enumerate(self.csv_files, 1):
             logger.info(f"Processing file {file_index}/{len(self.csv_files)}: {csv_file}")
-            self._load_single_file(csv_file, file_index)
+            # First file uses fast batch insert (assuming empty DB)
+            # Subsequent files use UPSERT logic for updates
+            use_upsert = (file_index > 1)
+            self._load_single_file(csv_file, file_index, use_upsert=use_upsert)
         
         # Write error log if there are errors
         if self.error_log:
@@ -613,8 +737,18 @@ class InvoiceLoader:
                     f.write(f"{error.get('file', 'unknown')},{error['row_number']},{error['pms_hmy']},{error['error']}\n")
             logger.info(f"Error log written to invoice_loader_errors.log")
     
-    def _load_single_file(self, csv_file: str, file_index: int):
-        """Load data from a single CSV file."""
+    def _load_single_file(self, csv_file: str, file_index: int, use_upsert: bool = False):
+        """
+        Load data from a single CSV file.
+        
+        Args:
+            csv_file: Path to CSV file
+            file_index: Index of file being processed
+            use_upsert: If True, use UPSERT logic; if False, use simple batch INSERT
+        """
+        insert_mode = "UPSERT (with conflict resolution)" if use_upsert else "BATCH INSERT (fast mode)"
+        logger.info(f"Insert mode: {insert_mode}")
+        
         try:
             # Count total rows for progress bar
             with open(csv_file, 'r', encoding='utf-8') as f:
@@ -637,15 +771,10 @@ class InvoiceLoader:
                 
                 row_count = 0
                 savepoint_count = 0
+                batch_buffer = []  # Buffer for batch inserts
                 
                 for row in reader:
                     row_count += 1
-                    
-                    # Create savepoint every batch_size rows
-                    if row_count % self.batch_size == 1:
-                        savepoint_name = f"savepoint_{savepoint_count}"
-                        self.cursor.execute(f"SAVEPOINT {savepoint_name}")
-                        logger.debug(f"Created savepoint: {savepoint_name}")
                     
                     try:
                         # Transform row
@@ -657,29 +786,23 @@ class InvoiceLoader:
                             progress.update(1)
                             continue
                         
-                        # Insert row
-                        success, error_msg = self.insert_row(transformed)
-                        if success:
-                            file_stats['successful_inserts'] += 1
-                            self.stats['successful_inserts'] += 1
-                        else:
-                            # Insert failed - rollback to savepoint
-                            file_stats['failed_rows'] += 1
-                            self.stats['failed_rows'] += 1
-                            self.error_log.append({
-                                'file': csv_file,
-                                'row_number': row_count,
-                                'pms_hmy': row.get('HMY'),
-                                'error': error_msg or 'Insert failed'
-                            })
+                        # Add to batch buffer
+                        batch_buffer.append(transformed)
+                        
+                        # Process batch when it reaches insert_batch_size
+                        if len(batch_buffer) >= self.insert_batch_size:
+                            if use_upsert:
+                                successful, failed = self.batch_insert_upsert(batch_buffer)
+                            else:
+                                successful, failed = self.batch_insert_simple(batch_buffer)
                             
-                            # Rollback to savepoint to recover from error
-                            try:
-                                savepoint_name = f"savepoint_{savepoint_count}"
-                                self.cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name}")
-                                logger.debug(f"Rolled back to {savepoint_name} after insert failure")
-                            except Exception as rb_error:
-                                logger.error(f"Failed to rollback to savepoint: {rb_error}")
+                            file_stats['successful_inserts'] += successful
+                            self.stats['successful_inserts'] += successful
+                            file_stats['failed_rows'] += failed
+                            self.stats['failed_rows'] += failed
+                            
+                            # Clear buffer
+                            batch_buffer = []
                         
                     except Exception as e:
                         file_stats['failed_rows'] += 1
@@ -691,17 +814,22 @@ class InvoiceLoader:
                             'pms_hmy': row.get('HMY'),
                             'error': str(e)
                         })
-                        
-                        # Rollback to savepoint
-                        try:
-                            savepoint_name = f"savepoint_{savepoint_count}"
-                            self.cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name}")
-                            logger.debug(f"Rolled back to {savepoint_name} after exception")
-                        except Exception as rb_error:
-                            logger.error(f"Failed to rollback to savepoint: {rb_error}")
                     
-                    # Commit at batch boundaries
+                    # Commit at batch_size boundaries
                     if row_count % self.batch_size == 0:
+                        # Insert remaining batch buffer before commit
+                        if batch_buffer:
+                            if use_upsert:
+                                successful, failed = self.batch_insert_upsert(batch_buffer)
+                            else:
+                                successful, failed = self.batch_insert_simple(batch_buffer)
+                            
+                            file_stats['successful_inserts'] += successful
+                            self.stats['successful_inserts'] += successful
+                            file_stats['failed_rows'] += failed
+                            self.stats['failed_rows'] += failed
+                            batch_buffer = []
+                        
                         try:
                             self.conn.commit()
                             savepoint_count += 1
@@ -711,6 +839,18 @@ class InvoiceLoader:
                             self.conn.rollback()
                     
                     progress.update(1)
+                
+                # Insert any remaining rows in buffer
+                if batch_buffer:
+                    if use_upsert:
+                        successful, failed = self.batch_insert_upsert(batch_buffer)
+                    else:
+                        successful, failed = self.batch_insert_simple(batch_buffer)
+                    
+                    file_stats['successful_inserts'] += successful
+                    self.stats['successful_inserts'] += successful
+                    file_stats['failed_rows'] += failed
+                    self.stats['failed_rows'] += failed
                 
                 # Final commit
                 try:
@@ -815,7 +955,8 @@ def main():
         db_url=args.db_url,
         csv_files=csv_files,
         batch_size=args.batch_size,
-        use_tunnel=args.tunnel
+        use_tunnel=args.tunnel,
+        insert_batch_size=1000  # Batch 1000 rows per insert
     )
     
     try:
